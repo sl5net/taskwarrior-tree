@@ -1,0 +1,835 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+from dataclasses import dataclass
+from typing import Any
+
+from rich.text import Text
+from textual.app import App, ComposeResult
+from textual.binding import Binding
+from textual.containers import Horizontal, Vertical
+from textual.screen import ModalScreen
+from textual.widgets import Button, Footer, Header, Input, Label, Select, Static, Tree
+from textual.widgets.tree import TreeNode
+
+
+TASK_BIN = shutil.which("task") or os.path.expanduser("~/.local/bin/task")
+PRIO_ORDER = {"H": 0, "M": 1, "L": 2}
+
+
+@dataclass
+class NodeMeta:
+    kind: str  # "root" | "project" | "task"
+    project: str = ""
+    uuid: str | None = None
+    task: dict[str, Any] | None = None
+
+
+def run_task(args: list[str]) -> tuple[bool, str]:
+    cmd = [TASK_BIN, "rc.confirmation=no", "rc.bulk=0", *args]
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    except OSError as exc:
+        return False, str(exc)
+    if res.returncode != 0:
+        err = (res.stderr or res.stdout or f"Exit-Code {res.returncode}").strip()
+        return False, err
+    return True, res.stdout
+
+
+def load_tasks() -> tuple[list[dict[str, Any]], str | None]:
+    ok, out = run_task(["export"])
+    if not ok:
+        return [], out
+    try:
+        data = json.loads(out or "[]")
+    except json.JSONDecodeError as exc:
+        return [], f"JSON-Fehler bei 'task export': {exc}"
+    tasks = [t for t in data if t.get("status") not in ("deleted", "recurring")]
+    return tasks, None
+
+
+class TaskEditModal(ModalScreen[dict[str, Any] | None]):
+    CSS = """
+    TaskEditModal {
+        align: center middle;
+    }
+    #dialog {
+        width: 72;
+        max-width: 92%;
+        height: auto;
+        border: thick $accent;
+        background: $surface;
+        padding: 1 2;
+    }
+    .field-label {
+        margin-top: 1;
+        color: $text-muted;
+    }
+    #buttons {
+        margin-top: 2;
+        height: auto;
+        align: right middle;
+    }
+    #buttons Button {
+        margin-left: 1;
+    }
+    """
+
+    BINDINGS = [
+        Binding("escape", "cancel", "Abbrechen"),
+        Binding("ctrl+s", "save", "Speichern"),
+    ]
+
+    def __init__(
+        self,
+        title: str,
+        description: str = "",
+        project: str = "",
+        priority: str = "",
+        tags: list[str] | None = None,
+    ) -> None:
+        super().__init__()
+        self.modal_title = title
+        self.init_desc = description
+        self.init_proj = project
+        self.init_prio = priority if priority in ("H", "M", "L") else ""
+        self.init_tags = " ".join(tags or [])
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="dialog"):
+            yield Label(f"[bold]{self.modal_title}[/bold]")
+            yield Label("Beschreibung (Enter = Speichern, Esc = Abbrechen)", classes="field-label")
+            yield Input(value=self.init_desc, placeholder="Aufgabe...", id="desc")
+            yield Label("Gruppe / Projekt (z. B. Ideen.App.Login)", classes="field-label")
+            yield Input(value=self.init_proj, placeholder="(leer = ohne Gruppe)", id="proj")
+            yield Label("Priorität", classes="field-label")
+            yield Select(
+                options=[
+                    ("Keine", ""),
+                    ("Hoch (H)", "H"),
+                    ("Mittel (M)", "M"),
+                    ("Niedrig (L)", "L"),
+                ],
+                value=self.init_prio,
+                allow_blank=False,
+                id="prio",
+            )
+            yield Label("Tags (mit Leerzeichen getrennt, z. B. idee wichtig)", classes="field-label")
+            yield Input(value=self.init_tags, placeholder="optional", id="tags")
+            with Horizontal(id="buttons"):
+                yield Button("Abbrechen (Esc)", id="cancel")
+                yield Button("Speichern (Enter)", variant="primary", id="save")
+
+    def on_mount(self) -> None:
+        self.query_one("#desc", Input).focus()
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+    def action_save(self) -> None:
+        desc = self.query_one("#desc", Input).value.strip()
+        if not desc:
+            self.notify("Beschreibung darf nicht leer sein.", severity="warning")
+            self.query_one("#desc", Input).focus()
+            return
+        proj = self.query_one("#proj", Input).value.strip()
+        prio_val = self.query_one("#prio", Select).value
+        prio = str(prio_val) if prio_val in ("H", "M", "L") else ""
+        raw_tags = self.query_one("#tags", Input).value.strip().split()
+        tags = [t.lstrip("+") for t in raw_tags if t.lstrip("+")]
+        self.dismiss(
+            {
+                "description": desc,
+                "project": proj,
+                "priority": prio,
+                "tags": tags,
+            }
+        )
+
+    def on_input_submitted(self, _: Input.Submitted) -> None:
+        self.action_save()
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "save":
+            self.action_save()
+        else:
+            self.action_cancel()
+
+
+class GroupPromptModal(ModalScreen[str | None]):
+    CSS = """
+    GroupPromptModal {
+        align: center middle;
+    }
+    #gbox {
+        width: 64;
+        max-width: 90%;
+        height: auto;
+        border: thick $accent;
+        background: $surface;
+        padding: 1 2;
+    }
+    #gbuttons {
+        margin-top: 1;
+        height: auto;
+        align: right middle;
+    }
+    #gbuttons Button {
+        margin-left: 1;
+    }
+    """
+
+    BINDINGS = [Binding("escape", "cancel", "Abbrechen")]
+
+    def __init__(self, title: str, initial: str = "") -> None:
+        super().__init__()
+        self.prompt_title = title
+        self.initial = initial
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="gbox"):
+            yield Label(f"[bold]{self.prompt_title}[/bold]")
+            yield Input(value=self.initial, placeholder="z. B. Ideen.App", id="group_input")
+            with Horizontal(id="gbuttons"):
+                yield Button("Abbrechen", id="cancel")
+                yield Button("Übernehmen", variant="primary", id="ok")
+
+    def on_mount(self) -> None:
+        inp = self.query_one("#group_input", Input)
+        inp.focus()
+        inp.cursor_position = len(inp.value)
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+    def _submit(self) -> None:
+        self.dismiss(self.query_one("#group_input", Input).value.strip())
+
+    def on_input_submitted(self, _: Input.Submitted) -> None:
+        self._submit()
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "ok":
+            self._submit()
+        else:
+            self.action_cancel()
+
+
+class ConfirmModal(ModalScreen[bool]):
+    CSS = """
+    ConfirmModal {
+        align: center middle;
+    }
+    #cbox {
+        width: 60;
+        max-width: 90%;
+        height: auto;
+        border: thick $warning;
+        background: $surface;
+        padding: 1 2;
+    }
+    #cbuttons {
+        margin-top: 1;
+        height: auto;
+        align: right middle;
+    }
+    #cbuttons Button {
+        margin-left: 1;
+    }
+    """
+
+    BINDINGS = [
+        Binding("escape", "no", "Nein"),
+        Binding("n", "no", "Nein"),
+        Binding("y", "yes", "Ja"),
+        Binding("j", "yes", "Ja"),
+        Binding("enter", "yes", "Ja"),
+    ]
+
+    def __init__(self, message: str) -> None:
+        super().__init__()
+        self.message = message
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="cbox"):
+            yield Label(self.message)
+            with Horizontal(id="cbuttons"):
+                yield Button("Nein (Esc)", id="no")
+                yield Button("Ja (Enter)", variant="warning", id="yes")
+
+    def action_no(self) -> None:
+        self.dismiss(False)
+
+    def action_yes(self) -> None:
+        self.dismiss(True)
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        self.dismiss(event.button.id == "yes")
+
+
+class TaskTree(Tree[NodeMeta]):
+    auto_expand = False
+
+    BINDINGS = [
+        Binding("up", "cursor_up", "Hoch", show=False),
+        Binding("down", "cursor_down", "Runter", show=False),
+        Binding("k", "cursor_up", "Hoch", show=False),
+        Binding("j", "cursor_down", "Runter", show=False),
+        Binding("pageup", "page_up_cursor", "Seite ↑", show=False),
+        Binding("pagedown", "page_down_cursor", "Seite ↓", show=False),
+        Binding("left", "collapse_or_parent", "Zuklappen"),
+        Binding("right", "expand_or_child", "Aufklappen"),
+        Binding("space", "app.toggle_done", "Abhaken", priority=True),
+        Binding("enter", "app.edit_item", "Editieren", priority=True),
+        Binding("tab", "app.indent_item", "Eingruppieren", priority=True),
+        Binding("shift+tab", "app.outdent_item", "Rausgruppieren", priority=True),
+    ]
+
+    def action_page_up_cursor(self) -> None:
+        steps = max(1, self.size.height - 2)
+        for _ in range(steps):
+            self.action_cursor_up()
+
+    def action_page_down_cursor(self) -> None:
+        steps = max(1, self.size.height - 2)
+        for _ in range(steps):
+            self.action_cursor_down()
+
+    def action_collapse_or_parent(self) -> None:
+        node = self.cursor_node
+        if node is None:
+            return
+        if node.allow_expand and node.is_expanded:
+            node.collapse()
+        elif node.parent is not None and node.parent is not self.root:
+            self.move_cursor(node.parent)
+
+    def action_expand_or_child(self) -> None:
+        node = self.cursor_node
+        if node is None:
+            return
+        if node.allow_expand:
+            if not node.is_expanded:
+                node.expand()
+            elif node.children:
+                self.move_cursor(node.children[0])
+
+
+class TaskTreeApp(App[None]):
+    TITLE = "TaskTree (Taskwarrior)"
+    CSS = """
+    TaskTree {
+        height: 1fr;
+        padding: 0 1;
+    }
+    #statusbar {
+        height: 1;
+        background: $panel;
+        color: $text-muted;
+        padding: 0 1;
+    }
+    """
+
+    BINDINGS = [
+        Binding("a", "add_item", "Neu"),
+        Binding("e", "edit_item", "Edit"),
+        Binding("d", "toggle_done", "Abhaken", show=False),
+        Binding("x", "delete_item", "Löschen"),
+        Binding("v", "toggle_completed", "Erledigte an/aus"),
+        Binding("c", "toggle_all_expand", "Alle auf/zu"),
+        Binding("r", "refresh_tree", "Neu laden"),
+        Binding("q", "quit", "Beenden"),
+    ]
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.tasks: list[dict[str, Any]] = []
+        self.show_completed: bool = True
+        self.all_expanded: bool = True
+
+    def compose(self) -> ComposeResult:
+        yield Header()
+        yield TaskTree("Aufgaben", data=NodeMeta(kind="root"))
+        yield Static("", id="statusbar")
+        yield Footer()
+
+    def on_mount(self) -> None:
+        tree = self.query_one(TaskTree)
+        tree.show_root = False
+        tree.focus()
+        self.refresh_tree(initial=True)
+
+    def _collect_expanded_projects(self, node: TreeNode[NodeMeta], out: set[str]) -> None:
+        for child in node.children:
+            if child.data and child.data.kind == "project":
+                if child.is_expanded:
+                    out.add(child.data.project)
+                self._collect_expanded_projects(child, out)
+
+    def _find_node_by_key(
+        self, node: TreeNode[NodeMeta], target_uuid: str | None, target_project: str | None
+    ) -> TreeNode[NodeMeta] | None:
+        for child in node.children:
+            if child.data:
+                if target_uuid and child.data.kind == "task" and child.data.uuid == target_uuid:
+                    return child
+                if not target_uuid and target_project and child.data.kind == "project" and child.data.project == target_project:
+                    return child
+            found = self._find_node_by_key(child, target_uuid, target_project)
+            if found is not None:
+                return found
+        return None
+
+    def _format_project_label(self, name: str, done: int, total: int) -> Text:
+        pct = round(done * 100 / total) if total > 0 else 0
+        txt = Text()
+        txt.append("📁 ", style="bold cyan")
+        txt.append(name, style="bold white")
+        if total > 0:
+            color = "bold green" if done == total else ("yellow" if pct >= 50 else "cyan")
+            txt.append(f"  [{done}/{total} · {pct}%]", style=color)
+        return txt
+
+    def _format_task_label(self, t: dict[str, Any]) -> Text:
+        is_done = t.get("status") == "completed"
+        prio = t.get("priority", "")
+        desc = t.get("description", "")
+        tags = t.get("tags") or []
+
+        txt = Text()
+        if is_done:
+            txt.append("[x] ", style="dim green")
+        else:
+            txt.append("[ ] ", style="bold white")
+
+        if prio == "H":
+            txt.append("[H] ", style="bold red" if not is_done else "dim")
+        elif prio == "M":
+            txt.append("[M] ", style="bold yellow" if not is_done else "dim")
+        elif prio == "L":
+            txt.append("[L] ", style="blue" if not is_done else "dim")
+
+        if is_done:
+            txt.append(desc, style="dim strike")
+        else:
+            txt.append(desc, style="white")
+
+        if tags:
+            txt.append("  " + " ".join(f"+{tag}" for tag in tags), style="dim magenta")
+        return txt
+
+    def _task_sort_key(self, t: dict[str, Any]) -> tuple[int, int, float, str]:
+        is_done = 1 if t.get("status") == "completed" else 0
+        prio = PRIO_ORDER.get(t.get("priority", ""), 3)
+        urg = -float(t.get("urgency") or 0.0)
+        return (is_done, prio, urg, str(t.get("description", "")).lower())
+
+    def refresh_tree(
+        self,
+        initial: bool = False,
+        focus_uuid: str | None = None,
+        focus_project: str | None = None,
+    ) -> None:
+        tree = self.query_one(TaskTree)
+
+        expanded_projects: set[str] = set()
+        if not initial:
+            self._collect_expanded_projects(tree.root, expanded_projects)
+
+        if focus_uuid is None and focus_project is None and tree.cursor_node and tree.cursor_node.data:
+            if tree.cursor_node.data.kind == "task":
+                focus_uuid = tree.cursor_node.data.uuid
+            elif tree.cursor_node.data.kind == "project":
+                focus_project = tree.cursor_node.data.project
+
+        tasks, err = load_tasks()
+        if err:
+            self.notify(err, severity="error")
+            return
+        self.tasks = tasks
+
+        # Projekt-Hierarchie + rekursive Statistik aufbauen
+        all_projects: set[str] = set()
+        tasks_by_proj: dict[str, list[dict[str, Any]]] = {}
+        for t in tasks:
+            proj = (t.get("project") or "").strip()
+            tasks_by_proj.setdefault(proj, []).append(t)
+            if proj:
+                parts = proj.split(".")
+                for i in range(1, len(parts) + 1):
+                    all_projects.add(".".join(parts[:i]))
+
+        stats: dict[str, list[int]] = {p: [0, 0] for p in all_projects}
+        total_done = 0
+        total_all = 0
+        for t in tasks:
+            done_inc = 1 if t.get("status") == "completed" else 0
+            total_done += done_inc
+            total_all += 1
+            proj = (t.get("project") or "").strip()
+            if proj:
+                parts = proj.split(".")
+                for i in range(1, len(parts) + 1):
+                    prefix = ".".join(parts[:i])
+                    stats[prefix][0] += done_inc
+                    stats[prefix][1] += 1
+
+        tree.clear()
+        tree.root.expand()
+
+        children_map: dict[str, list[str]] = {}
+        for p in sorted(all_projects):
+            parent_p = p.rsplit(".", 1)[0] if "." in p else ""
+            children_map.setdefault(parent_p, []).append(p)
+
+        def populate(parent_node: TreeNode[NodeMeta], proj_path: str) -> None:
+            for sub_p in children_map.get(proj_path, []):
+                short_name = sub_p.rsplit(".", 1)[-1]
+                done_c, tot_c = stats.get(sub_p, [0, 0])
+                sub_node = parent_node.add(
+                    self._format_project_label(short_name, done_c, tot_c),
+                    data=NodeMeta(kind="project", project=sub_p),
+                    expand=initial or (sub_p in expanded_projects),
+                )
+                populate(sub_node, sub_p)
+
+            proj_tasks = sorted(tasks_by_proj.get(proj_path, []), key=self._task_sort_key)
+            for t in proj_tasks:
+                if not self.show_completed and t.get("status") == "completed":
+                    continue
+                parent_node.add_leaf(
+                    self._format_task_label(t),
+                    data=NodeMeta(
+                        kind="task",
+                        project=proj_path,
+                        uuid=t.get("uuid"),
+                        task=t,
+                    ),
+                )
+
+        populate(tree.root, "")
+
+        # Statusbar aktualisieren
+        pct_all = round(total_done * 100 / total_all) if total_all > 0 else 0
+        vis = "An" if self.show_completed else "Aus"
+        self.query_one("#statusbar", Static).update(
+            f"Gesamt: {total_done}/{total_all} erledigt ({pct_all}%)  |  Erledigte anzeigen (v): {vis}"
+        )
+
+        # Cursor wiederherstellen
+        target = self._find_node_by_key(tree.root, focus_uuid, focus_project)
+        if target is not None:
+            tree.move_cursor(target)
+            tree.scroll_to_node(target)
+        elif tree.root.children:
+            tree.move_cursor(tree.root.children[0])
+
+    def action_refresh_tree(self) -> None:
+        self.refresh_tree()
+
+    def action_toggle_completed(self) -> None:
+        self.show_completed = not self.show_completed
+        self.refresh_tree()
+
+    def action_toggle_all_expand(self) -> None:
+        tree = self.query_one(TaskTree)
+        self.all_expanded = not self.all_expanded
+        for child in tree.root.children:
+            if child.allow_expand:
+                if self.all_expanded:
+                    child.expand_all()
+                else:
+                    child.collapse_all()
+
+    def _current_meta(self) -> tuple[TreeNode[NodeMeta] | None, NodeMeta | None]:
+        tree = self.query_one(TaskTree)
+        node = tree.cursor_node
+        return node, (node.data if node else None)
+
+    def _tasks_under_project(self, proj_prefix: str) -> list[dict[str, Any]]:
+        return [
+            t
+            for t in self.tasks
+            if (t.get("project") or "") == proj_prefix
+            or (t.get("project") or "").startswith(proj_prefix + ".")
+        ]
+
+    def action_toggle_done(self) -> None:
+        _, meta = self._current_meta()
+        if not meta:
+            return
+
+        if meta.kind == "task" and meta.task and meta.uuid:
+            is_done = meta.task.get("status") == "completed"
+            if is_done:
+                ok, err = run_task([meta.uuid, "modify", "status:pending"])
+            else:
+                ok, err = run_task([meta.uuid, "done"])
+            if not ok:
+                self.notify(err, severity="error")
+            else:
+                self.refresh_tree(focus_uuid=meta.uuid)
+            return
+
+        if meta.kind == "project":
+            sub_tasks = self._tasks_under_project(meta.project)
+            open_uuids = [
+                t["uuid"] for t in sub_tasks if t.get("status") != "completed" and t.get("uuid")
+            ]
+            if open_uuids:
+                def on_confirm(confirmed: bool | None) -> None:
+                    if not confirmed:
+                        return
+                    ok, err = run_task([*open_uuids, "done"])
+                    if not ok:
+                        self.notify(err, severity="error")
+                    else:
+                        self.refresh_tree(focus_project=meta.project)
+
+                self.push_screen(
+                    ConfirmModal(
+                        f"Alle [bold]{len(open_uuids)}[/bold] offenen Aufgaben in "
+                        f"[cyan]{meta.project}[/cyan] als erledigt abhaken?"
+                    ),
+                    on_confirm,
+                )
+            else:
+                done_uuids = [
+                    t["uuid"] for t in sub_tasks if t.get("status") == "completed" and t.get("uuid")
+                ]
+                if not done_uuids:
+                    return
+
+                def on_reopen(confirmed: bool | None) -> None:
+                    if not confirmed:
+                        return
+                    ok, err = run_task([*done_uuids, "modify", "status:pending"])
+                    if not ok:
+                        self.notify(err, severity="error")
+                    else:
+                        self.refresh_tree(focus_project=meta.project)
+
+                self.push_screen(
+                    ConfirmModal(
+                        f"Alle [bold]{len(done_uuids)}[/bold] Aufgaben in "
+                        f"[cyan]{meta.project}[/cyan] wieder öffnen?"
+                    ),
+                    on_reopen,
+                )
+
+    def action_add_item(self) -> None:
+        _, meta = self._current_meta()
+        default_proj = meta.project if meta else ""
+
+        def on_save(res: dict[str, Any] | None) -> None:
+            if not res:
+                return
+            args = ["add"]
+            if res["project"]:
+                args.append(f"project:{res['project']}")
+            if res["priority"]:
+                args.append(f"priority:{res['priority']}")
+            for tag in res["tags"]:
+                args.append(f"+{tag}")
+            args.extend(["--", res["description"]])
+            ok, err = run_task(args)
+            if not ok:
+                self.notify(err, severity="error")
+            else:
+                self.refresh_tree(focus_project=res["project"] or None)
+
+        self.push_screen(TaskEditModal("Neue Aufgabe", project=default_proj), on_save)
+
+    def action_edit_item(self) -> None:
+        _, meta = self._current_meta()
+        if not meta:
+            return
+
+        if meta.kind == "project":
+            old_proj = meta.project
+
+            def on_rename(new_proj: str | None) -> None:
+                if new_proj is None or new_proj == old_proj:
+                    return
+                self._rename_project_prefix(old_proj, new_proj)
+
+            self.push_screen(
+                GroupPromptModal(f"Gruppe '{old_proj}' umbenennen / verschieben:", initial=old_proj),
+                on_rename,
+            )
+            return
+
+        if meta.kind == "task" and meta.task and meta.uuid:
+            t = meta.task
+            old_tags = set(t.get("tags") or [])
+
+            def on_save(res: dict[str, Any] | None) -> None:
+                if not res:
+                    return
+                new_tags = set(res["tags"])
+                args = [meta.uuid, "modify", f"project:{res['project']}", f"priority:{res['priority']}"]
+                for tag in sorted(new_tags - old_tags):
+                    args.append(f"+{tag}")
+                for tag in sorted(old_tags - new_tags):
+                    args.append(f"-{tag}")
+                args.extend(["--", res["description"]])
+                ok, err = run_task(args)
+                if not ok:
+                    self.notify(err, severity="error")
+                else:
+                    self.refresh_tree(focus_uuid=meta.uuid)
+
+            self.push_screen(
+                TaskEditModal(
+                    "Aufgabe bearbeiten",
+                    description=t.get("description", ""),
+                    project=t.get("project", "") or "",
+                    priority=t.get("priority", "") or "",
+                    tags=list(old_tags),
+                ),
+                on_save,
+            )
+
+    def _rename_project_prefix(self, old_prefix: str, new_prefix: str) -> None:
+        affected = self._tasks_under_project(old_prefix)
+        for t in affected:
+            uuid = t.get("uuid")
+            if not uuid:
+                continue
+            cur = t.get("project") or ""
+            suffix = cur[len(old_prefix) :]
+            if new_prefix:
+                updated = f"{new_prefix}{suffix}"
+            else:
+                updated = suffix.lstrip(".")
+            ok, err = run_task([uuid, "modify", f"project:{updated}"])
+            if not ok:
+                self.notify(err, severity="error")
+                break
+        self.refresh_tree(focus_project=new_prefix or None)
+
+    def action_outdent_item(self) -> None:
+        _, meta = self._current_meta()
+        if not meta:
+            return
+
+        if meta.kind == "task" and meta.uuid:
+            cur = meta.project
+            if not cur:
+                self.notify("Aufgabe ist bereits auf oberster Ebene.")
+                return
+            new_proj = cur.rsplit(".", 1)[0] if "." in cur else ""
+            ok, err = run_task([meta.uuid, "modify", f"project:{new_proj}"])
+            if not ok:
+                self.notify(err, severity="error")
+            else:
+                self.refresh_tree(focus_uuid=meta.uuid)
+            return
+
+        if meta.kind == "project":
+            cur = meta.project
+            new_proj = cur.rsplit(".", 1)[0] if "." in cur else ""
+            self._rename_project_prefix(cur, new_proj)
+
+    def action_indent_item(self) -> None:
+        node, meta = self._current_meta()
+        if not meta or not node:
+            return
+
+        if meta.kind == "task" and meta.uuid:
+            # Wenn direkt darüber ein Gruppen-Ordner in derselben Ebene liegt -> sofort dort einsortieren
+            if node.parent is not None:
+                siblings = node.parent.children
+                idx = siblings.index(node)
+                for prev in reversed(siblings[:idx]):
+                    if prev.data and prev.data.kind == "project":
+                        target_proj = prev.data.project
+                        ok, err = run_task([meta.uuid, "modify", f"project:{target_proj}"])
+                        if not ok:
+                            self.notify(err, severity="error")
+                        else:
+                            self.refresh_tree(focus_uuid=meta.uuid)
+                        return
+
+            prefix = f"{meta.project}." if meta.project else ""
+
+            def on_group(new_proj: str | None) -> None:
+                if new_proj is None:
+                    return
+                ok, err = run_task([meta.uuid, "modify", f"project:{new_proj}"])
+                if not ok:
+                    self.notify(err, severity="error")
+                else:
+                    self.refresh_tree(focus_uuid=meta.uuid)
+
+            self.push_screen(
+                GroupPromptModal("In Gruppe / Untergruppe verschieben:", initial=prefix),
+                on_group,
+            )
+            return
+
+        if meta.kind == "project":
+            old_proj = meta.project
+
+            def on_move(new_proj: str | None) -> None:
+                if new_proj is None or new_proj == old_proj:
+                    return
+                self._rename_project_prefix(old_proj, new_proj)
+
+            self.push_screen(
+                GroupPromptModal(f"Gruppe '{old_proj}' verschieben nach:", initial=old_proj),
+                on_move,
+            )
+
+    def action_delete_item(self) -> None:
+        _, meta = self._current_meta()
+        if not meta:
+            return
+
+        if meta.kind == "task" and meta.task and meta.uuid:
+            desc = meta.task.get("description", "")
+
+            def on_del(confirmed: bool | None) -> None:
+                if not confirmed:
+                    return
+                ok, err = run_task([meta.uuid, "delete"])
+                if not ok:
+                    self.notify(err, severity="error")
+                else:
+                    self.refresh_tree()
+
+            self.push_screen(
+                ConfirmModal(f"Aufgabe wirklich löschen?\n[bold]{desc}[/bold]"),
+                on_del,
+            )
+            return
+
+        if meta.kind == "project":
+            uuids = [t["uuid"] for t in self._tasks_under_project(meta.project) if t.get("uuid")]
+            if not uuids:
+                return
+
+            def on_del_group(confirmed: bool | None) -> None:
+                if not confirmed:
+                    return
+                ok, err = run_task([*uuids, "delete"])
+                if not ok:
+                    self.notify(err, severity="error")
+                else:
+                    self.refresh_tree()
+
+            self.push_screen(
+                ConfirmModal(
+                    f"Gruppe [cyan]{meta.project}[/cyan] mit [bold]{len(uuids)}[/bold] Aufgaben löschen?"
+                ),
+                on_del_group,
+            )
+
+
+if __name__ == "__main__":
+    TaskTreeApp().run()

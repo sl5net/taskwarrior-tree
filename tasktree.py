@@ -654,11 +654,15 @@ class TaskTreeApp(App[None]):
         )
 
         target = self._find_node_by_key(tree.root, focus_uuid, focus_project)
-        if target is not None:
-            tree.move_cursor(target)
-            tree.scroll_to_node(target)
-        elif tree.root.children:
-            tree.move_cursor(tree.root.children[0])
+        focus_node = target if target is not None else (tree.root.children[0] if tree.root.children else None)
+        if focus_node is not None:
+            tree.call_after_refresh(self._restore_tree_cursor, tree, focus_node)
+
+    def _restore_tree_cursor(self, tree: TaskTree, node: TreeNode[NodeMeta]) -> None:
+        """Apply cursor and scroll position after Textual rebuilds tree lines."""
+        if node.parent is not None or node is tree.root:
+            tree.move_cursor(node)
+            tree.scroll_to_node(node)
 
     def action_refresh_tree(self) -> None:
         self.refresh_tree()
