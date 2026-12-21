@@ -28,6 +28,8 @@ class TaskTree(Tree[NodeMeta]):
         Binding("ctrl+down", "app.move_down", "Task ↓", priority=True),
         Binding("K", "app.move_up", "Task ↑", show=False),
         Binding("J", "app.move_down", "Task ↓", show=False),
+        Binding("ctrl+right", "app.nest_under_previous", "Verschachteln", priority=True),
+        Binding("ctrl+left", "app.unnest_task", "Entschachteln", priority=True),
     ]
 
     def action_page_up_cursor(self) -> None:

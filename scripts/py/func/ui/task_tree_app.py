@@ -12,10 +12,17 @@ from textual.widgets.tree import TreeNode
 
 from scripts.py.func.config import PRIO_ORDER
 from scripts.py.func.node_meta import NodeMeta
-from scripts.py.func.order.load_order_map import load_order_map
-from scripts.py.func.order.save_order_map import save_order_map
 from scripts.py.func.taskwarrior.load_tasks import load_tasks
 from scripts.py.func.taskwarrior.run_task import run_task
+
+from scripts.py.func.treedb.get_children import get_children
+from scripts.py.func.treedb.get_descendant_uuids import get_descendant_uuids
+from scripts.py.func.treedb.get_node import get_node
+from scripts.py.func.treedb.move_node import move_node
+from scripts.py.func.treedb.reconcile_with_taskwarrior import reconcile_with_taskwarrior
+from scripts.py.func.treedb.rename_project_for_subtree import rename_project_for_subtree
+from scripts.py.func.treedb.set_order import set_order
+from scripts.py.func.treedb.set_parent import set_parent
 from scripts.py.func.ui.confirm_modal import ConfirmModal
 from scripts.py.func.ui.group_choose_modal import GroupChooseModal
 from scripts.py.func.ui.task_edit_modal import TaskEditModal
@@ -53,7 +60,6 @@ class TaskTreeApp(App[None]):
         super().__init__()
         self.tasks: list[dict[str, Any]] = []
         self.all_projects: list[str] = []
-        self.order_map: dict[str, list[str]] = load_order_map()
         self.show_completed: bool = True
         self.all_expanded: bool = True
 
@@ -128,20 +134,23 @@ class TaskTreeApp(App[None]):
             txt.append("  " + " ".join(f"+{tag}" for tag in tags), style="dim magenta")
         return txt
 
-    def _sort_project_tasks(self, proj_path: str, proj_tasks: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        manual_list = self.order_map.get(proj_path, [])
-        manual_idx = {uuid: i for i, uuid in enumerate(manual_list)}
 
-        def key(t: dict[str, Any]) -> tuple[int, int, int, float, str]:
-            is_done = 1 if t.get("status") == "completed" else 0
-            uuid = str(t.get("uuid") or "")
-            m_pos = manual_idx.get(uuid, 10**9) if is_done == 0 else 10**9
-            prio = PRIO_ORDER.get(t.get("priority", ""), 3)
-            urg = -float(t.get("urgency") or 0.0)
-            return (is_done, m_pos, prio, urg, str(t.get("description", "")).lower())
-
-        return sorted(proj_tasks, key=key)
-
+    def _priority_sort_key(self, t: dict[str, Any]) -> tuple[int, float, str]:
+        # Fallback ordering, used only to rebuild positions on "Prio-Sort"
+        # (action_reset_sort). Day-to-day sibling order is tree_nodes.position
+        # (see scripts/py/func/treedb), not this key.
+        prio = PRIO_ORDER.get(t.get("priority", ""), 3)
+        urg = -float(t.get("urgency") or 0.0)
+        return (prio, urg, str(t.get("description", "")).lower())
+    def _order_for_display(self, uuids: list[str], tasks_by_uuid: dict[str, dict[str, Any]]) -> list[str]:
+        # tree_nodes.position carries no completed/pending distinction, so
+        # completed tasks are stable-sorted to the end here at display time,
+        # keeping the relative order within each group unchanged.
+        return sorted(
+            uuids,
+            key=lambda u: 1 if tasks_by_uuid.get(u, {}).get("status") == "completed" else 0,
+        )
+    
     def refresh_tree(
         self,
         initial: bool = False,
@@ -164,8 +173,25 @@ class TaskTreeApp(App[None]):
         if err:
             self.notify(err, severity="error")
             return
-        self.tasks = tasks
 
+        self.tasks = tasks
+        tasks_by_uuid: dict[str, dict[str, Any]] = {
+            str(t["uuid"]): t for t in tasks if t.get("uuid")
+        }
+        # Prune tree_nodes rows for tasks no longer present in Taskwarrior
+        # (e.g. "task delete"/"task purge" run outside this app); cascades
+        # to nested descendants automatically (see treedb schema).
+        reconcile_with_taskwarrior(set(tasks_by_uuid))
+        node_by_uuid: dict[str, tuple[str | None, str]] = {}
+        for uuid, t in tasks_by_uuid.items():
+            node = get_node(uuid)
+            if node is None:
+                # Newly seen task: register it as a top-level task in its
+                # current Taskwarrior project.
+                proj = (t.get("project") or "").strip()
+                set_parent(uuid, None, proj)
+                node = (None, proj)
+            node_by_uuid[uuid] = node
         all_projects_set: set[str] = set()
         tasks_by_proj: dict[str, list[dict[str, Any]]] = {}
         for t in tasks:
@@ -201,6 +227,43 @@ class TaskTreeApp(App[None]):
             parent_p = p.rsplit(".", 1)[0] if "." in p else ""
             children_map.setdefault(parent_p, []).append(p)
 
+
+        def add_task_subtree(parent_node: TreeNode[NodeMeta], t: dict[str, Any], proj_path: str) -> None:
+            # Nested children (tree_nodes.parent_uuid) are Taskwarrior
+            # tasks nested under another task rather than under a project;
+            # Taskwarrior itself has no such concept (see treedb package).
+            uuid = str(t.get("uuid") or "")
+            child_tasks = [tasks_by_uuid[c] for c in get_children(uuid) if c in tasks_by_uuid]
+            meta = NodeMeta(kind="task", project=proj_path, uuid=t.get("uuid"), task=t)
+            if child_tasks:
+                task_node = parent_node.add(self._format_task_label(t), data=meta, expand=True)
+                for child_t in child_tasks:
+                    if not self.show_completed and child_t.get("status") == "completed":
+                        continue
+                    add_task_subtree(task_node, child_t, proj_path)
+            else:
+                parent_node.add_leaf(self._format_task_label(t), data=meta)
+
+
+        def add_task_subtree(parent_node: TreeNode[NodeMeta], t: dict[str, Any], proj_path: str) -> None:
+            # Nested children (tree_nodes.parent_uuid) are Taskwarrior tasks
+            # nested under another task rather than under a project;
+            # Taskwarrior itself has no such concept (see treedb package).
+            uuid = str(t.get("uuid") or "")
+            child_uuids = self._order_for_display(get_children(uuid), tasks_by_uuid)
+            meta = NodeMeta(kind="task", project=proj_path, uuid=t.get("uuid"), task=t)
+            if child_uuids:
+                task_node = parent_node.add(self._format_task_label(t), data=meta, expand=True)
+                for child_uuid in child_uuids:
+                    child_t = tasks_by_uuid.get(child_uuid)
+                    if child_t is None:
+                        continue
+                    if not self.show_completed and child_t.get("status") == "completed":
+                        continue
+                    add_task_subtree(task_node, child_t, proj_path)
+            else:
+                parent_node.add_leaf(self._format_task_label(t), data=meta)
+
         def populate(parent_node: TreeNode[NodeMeta], proj_path: str) -> None:
             for sub_p in children_map.get(proj_path, []):
                 short_name = sub_p.rsplit(".", 1)[-1]
@@ -211,21 +274,14 @@ class TaskTreeApp(App[None]):
                     expand=initial or (sub_p in expanded_projects),
                 )
                 populate(sub_node, sub_p)
-
-            proj_tasks = self._sort_project_tasks(proj_path, tasks_by_proj.get(proj_path, []))
-            for t in proj_tasks:
+            top_level_uuids = self._order_for_display(get_children(None, proj_path), tasks_by_uuid)
+            for uuid in top_level_uuids:
+                t = tasks_by_uuid.get(uuid)
+                if t is None:
+                    continue
                 if not self.show_completed and t.get("status") == "completed":
                     continue
-                parent_node.add_leaf(
-                    self._format_task_label(t),
-                    data=NodeMeta(
-                        kind="task",
-                        project=proj_path,
-                        uuid=t.get("uuid"),
-                        task=t,
-                    ),
-                )
-
+                add_task_subtree(parent_node, t, proj_path)
         populate(tree.root, "")
 
         pct_all = round(total_done * 100 / total_all) if total_all > 0 else 0
@@ -275,6 +331,8 @@ class TaskTreeApp(App[None]):
             or (t.get("project") or "").startswith(proj_prefix + ".")
         ]
 
+
+
     def _move_task(self, direction: int) -> None:
         _, meta = self._current_meta()
         if not meta or meta.kind != "task" or not meta.uuid or not meta.task:
@@ -283,26 +341,16 @@ class TaskTreeApp(App[None]):
         if meta.task.get("status") == "completed":
             self.notify("Nur offene Aufgaben können verschoben werden.")
             return
-
-        proj = meta.project
-        proj_tasks = [
-            t
-            for t in self.tasks
-            if (t.get("project") or "").strip() == proj and t.get("status") != "completed"
-        ]
-        ordered = self._sort_project_tasks(proj, proj_tasks)
-        uuids = [str(t["uuid"]) for t in ordered if t.get("uuid")]
-        if meta.uuid not in uuids:
-            return
-        idx = uuids.index(meta.uuid)
-        new_idx = idx + direction
-        if new_idx < 0 or new_idx >= len(uuids):
-            return
-
-        uuids[idx], uuids[new_idx] = uuids[new_idx], uuids[idx]
-        self.order_map[proj] = uuids
-        save_order_map(self.order_map)
+        # Completed siblings are skipped as move targets, matching the
+        # "completed tasks sink to the bottom" display rule in
+        # _order_for_display (tree_nodes.position itself is status-agnostic).
+        open_uuids = {
+            str(t["uuid"]) for t in self.tasks if t.get("status") != "completed" and t.get("uuid")
+        }
+        move_node(meta.uuid, direction, active_uuids=open_uuids)
         self.refresh_tree(focus_uuid=meta.uuid)
+        
+
 
     def action_move_up(self) -> None:
         self._move_task(-1)
@@ -315,32 +363,80 @@ class TaskTreeApp(App[None]):
         if not meta:
             return
         proj = meta.project
-        if proj in self.order_map:
-            del self.order_map[proj]
-            save_order_map(self.order_map)
-            self.notify(f"Gruppe '{proj or 'Oberste Ebene'}' wieder nach Priorität sortiert.")
-            self.refresh_tree(
-                focus_uuid=meta.uuid if meta.kind == "task" else None,
-                focus_project=meta.project if meta.kind == "project" else None,
-            )
-        else:
-            self.notify("Diese Gruppe ist bereits nach Priorität sortiert.")
-
+        # Resets only this project's top-level order (parent_uuid IS NULL),
+        # matching the previous per-project scope of this action; nested
+        # task children keep their own existing order.
+        top_level_in_proj = [
+            t
+            for t in self.tasks
+            if (t.get("project") or "").strip() == proj
+            and (get_node(str(t.get("uuid") or "")) or (None, ""))[0] is None
+        ]
+        ordered_uuids = [
+            str(t["uuid"])
+            for t in sorted(top_level_in_proj, key=self._priority_sort_key)
+            if t.get("uuid")
+        ]
+        if not ordered_uuids:
+            self.notify("Keine Aufgaben zum Sortieren in dieser Gruppe.")
+            return
+        set_order(ordered_uuids)
+        self.notify(f"Gruppe '{proj or 'Oberste Ebene'}' wieder nach Priorität sortiert.")
+        self.refresh_tree(
+            focus_uuid=meta.uuid if meta.kind == "task" else None,
+            focus_project=meta.project if meta.kind == "project" else None,
+        )
+        
     def action_toggle_done(self) -> None:
         _, meta = self._current_meta()
         if not meta:
             return
 
+
+
+
         if meta.kind == "task" and meta.task and meta.uuid:
-            is_done = meta.task.get("status") == "completed"
-            if is_done:
-                ok, err = run_task([meta.uuid, "modify", "status:pending"])
+            # get_descendant_uuids excludes the root uuid, so prepend meta.uuid.
+            subtree_uuids = list(
+                dict.fromkeys([meta.uuid, *get_descendant_uuids(meta.uuid)])
+            )
+            tasks_by_uuid = {
+                str(item["uuid"]): item for item in self.tasks if item.get("uuid")
+            }
+            present_uuids = [u for u in subtree_uuids if u in tasks_by_uuid]
+            open_uuids = [
+                u for u in present_uuids if tasks_by_uuid[u].get("status") != "completed"
+            ]
+            done_uuids = [
+                u for u in present_uuids if tasks_by_uuid[u].get("status") == "completed"
+            ]
+
+            target_uuids = open_uuids if open_uuids else done_uuids
+            if not target_uuids:
+                return
+            is_completing = bool(open_uuids)
+            cmd_tail = ["done"] if is_completing else ["modify", "status:pending"]
+
+            def apply_toggle(confirmed: bool | None) -> None:
+                if not confirmed:
+                    return
+                ok, err = run_task([*target_uuids, *cmd_tail])
+                if not ok:
+                    self.notify(err, severity="error")
+                else:
+                    self.refresh_tree(focus_uuid=meta.uuid)
+
+            if len(target_uuids) > 1:
+                action_label = "complete" if is_completing else "reopen"
+                self.push_screen(
+                    ConfirmModal(
+                        f"Really {action_label} all [bold]{len(target_uuids)}[/bold] "
+                        f"tasks in this subtree?"
+                    ),
+                    apply_toggle,
+                )
             else:
-                ok, err = run_task([meta.uuid, "done"])
-            if not ok:
-                self.notify(err, severity="error")
-            else:
-                self.refresh_tree(focus_uuid=meta.uuid)
+                apply_toggle(True)
             return
 
         if meta.kind == "project":
@@ -492,19 +588,20 @@ class TaskTreeApp(App[None]):
         if not meta:
             return
     
+
         if meta.kind == "task" and meta.uuid:
             cur = meta.project
             if not cur:
                 self.notify("Aufgabe ist bereits auf oberster Ebene.")
                 return
             new_proj = cur.rsplit(".", 1)[0] if "." in cur else ""
-            ok, err = run_task([meta.uuid, "modify", f"project:{new_proj}"])
+            ok, err = rename_project_for_subtree(meta.uuid, new_proj)
             if not ok:
                 self.notify(err, severity="error")
             else:
                 self.refresh_tree(focus_uuid=meta.uuid)
             return
-    
+        
         if meta.kind == "project":
             cur = meta.project
             parts = cur.split(".")
@@ -519,11 +616,12 @@ class TaskTreeApp(App[None]):
         if not meta:
             return
     
+
         if meta.kind == "task" and meta.uuid:
             def on_group(new_proj: str | None) -> None:
                 if new_proj is None or new_proj == meta.project:
                     return
-                ok, err = run_task([meta.uuid, "modify", f"project:{new_proj}"])
+                ok, err = rename_project_for_subtree(meta.uuid, new_proj)
                 if not ok:
                     self.notify(err, severity="error")
                 else:
@@ -566,5 +664,40 @@ class TaskTreeApp(App[None]):
                     initial_text="",
                     allow_root=bool(parent_proj),
                 ),
+
                 on_move,
             )
+
+    def action_nest_under_previous(self) -> None:
+        """Make the selected task a child of the task immediately above it
+        at the same level."""
+        tree = self.query_one(TaskTree)
+        node = tree.cursor_node
+        if node is None or node.data is None or node.data.kind != "task" or not node.data.uuid:
+            self.notify("Bitte eine einzelne Aufgabe markieren.")
+            return
+        siblings = node.parent.children if node.parent is not None else []
+        idx = siblings.index(node)
+        if idx == 0:
+            self.notify("Keine vorherige Aufgabe auf dieser Ebene.")
+            return
+        previous = siblings[idx - 1]
+        if previous.data is None or previous.data.kind != "task" or not previous.data.uuid:
+            self.notify("Vorheriges Element ist keine Aufgabe.")
+            return
+        if node.data.project != previous.data.project:
+            ok, err = rename_project_for_subtree(node.data.uuid, previous.data.project)
+            if not ok:
+                self.notify(err, severity="error")
+                return
+        set_parent(node.data.uuid, previous.data.uuid, previous.data.project)
+        self.refresh_tree(focus_uuid=node.data.uuid)
+    def action_unnest_task(self) -> None:
+        """Move the selected task back to the top level of its current
+        Taskwarrior project."""
+        _, meta = self._current_meta()
+        if not meta or meta.kind != "task" or not meta.uuid:
+            self.notify("Bitte eine einzelne Aufgabe markieren.")
+            return
+        set_parent(meta.uuid, None, meta.project)
+        self.refresh_tree(focus_uuid=meta.uuid)

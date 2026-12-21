@@ -51,6 +51,12 @@ class ConfirmModal(ModalScreen[bool]):
                 yield Button("Nein (Esc)", id="no")
                 yield Button("Ja (Enter)", variant="warning", id="yes")
 
+
+    def on_mount(self) -> None:
+        # Focus the confirm button so Enter confirms by default instead of
+        # activating the first-composed cancel button (which dismisses False).
+        self.query_one("#yes", Button).focus()
+
     def action_no(self) -> None:
         self.dismiss(False)
 
