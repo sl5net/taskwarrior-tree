@@ -24,7 +24,8 @@ from scripts.py.func.treedb.rename_project_for_subtree import rename_project_for
 from scripts.py.func.treedb.set_order import set_order
 from scripts.py.func.treedb.set_parent import set_parent
 from scripts.py.func.ui.confirm_modal import ConfirmModal
-from scripts.py.func.ui.group_choose_modal import GroupChooseModal
+
+from scripts.py.func.ui.group_choose_modal import TASK_TARGET_PREFIX, GroupChooseModal
 from scripts.py.func.ui.task_edit_modal import TaskEditModal
 from scripts.py.func.ui.task_tree import TaskTree
 
@@ -617,27 +618,64 @@ class TaskTreeApp(App[None]):
             return
     
 
+
         if meta.kind == "task" and meta.uuid:
-            def on_group(new_proj: str | None) -> None:
-                if new_proj is None or new_proj == meta.project:
+            excluded_uuids = {meta.uuid, *get_descendant_uuids(meta.uuid)}
+            node_info = get_node(meta.uuid)
+            current_parent_uuid = node_info[0] if node_info else None
+            target_project_by_uuid: dict[str, str] = {}
+            task_targets: list[tuple[str, str]] = []
+            for item in self.tasks:
+                uid = str(item.get("uuid") or "")
+                if not uid or uid in excluded_uuids:
+                    continue
+                proj = (item.get("project") or "").strip()
+                desc = (item.get("description") or "").strip() or uid[:8]
+                label = f"{desc}  [{proj}]" if proj else desc
+                target_project_by_uuid[uid] = proj
+                task_targets.append((uid, label))
+
+            def on_group(selected: str | None) -> None:
+                if selected is None:
                     return
-                ok, err = rename_project_for_subtree(meta.uuid, new_proj)
-                if not ok:
-                    self.notify(err, severity="error")
-                else:
+                if selected.startswith(TASK_TARGET_PREFIX):
+                    target_uuid = selected[len(TASK_TARGET_PREFIX) :]
+                    if target_uuid not in target_project_by_uuid:
+                        return
+                    target_project = target_project_by_uuid[target_uuid]
+                    if meta.project != target_project:
+                        ok, err = rename_project_for_subtree(meta.uuid, target_project)
+                        if not ok:
+                            self.notify(err, severity="error")
+                            return
+                    set_parent(meta.uuid, target_uuid, target_project)
                     self.refresh_tree(focus_uuid=meta.uuid)
-    
+                    return
+                if selected == meta.project and current_parent_uuid is None:
+                    return
+                if selected != meta.project:
+                    ok, err = rename_project_for_subtree(meta.uuid, selected)
+                    if not ok:
+                        self.notify(err, severity="error")
+                        return
+                # Choosing a project group un-nests the task to that group's top level.
+                set_parent(meta.uuid, None, selected)
+                self.refresh_tree(focus_uuid=meta.uuid)
+
             self.push_screen(
                 GroupChooseModal(
-                    "Aufgabe in Gruppe verschieben / neu anlegen:",
+                    "Move task to group or parent task:",
                     groups=self.all_projects,
                     current_group=meta.project,
                     initial_text="",
+                    allow_root=True,
+                    task_targets=task_targets,
+                    current_parent_uuid=current_parent_uuid,
                 ),
                 on_group,
             )
             return
-    
+        
         if meta.kind == "project":
             old_proj = meta.project
             short_name = old_proj.rsplit(".", 1)[-1]
