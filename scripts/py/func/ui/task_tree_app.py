@@ -288,7 +288,7 @@ class TaskTreeApp(App[None]):
         pct_all = round(total_done * 100 / total_all) if total_all > 0 else 0
         vis = "An" if self.show_completed else "Aus"
         self.query_one("#statusbar", Static).update(
-            f"Gesamt: {total_done}/{total_all} ({pct_all}%)  |  Strg+↑/↓ (oder Shift+K/J): schieben  |  s: Prio-Sort  |  Erledigte (v): {vis}"
+            f"Gesamt: {total_done}/{total_all} ({pct_all}%)  |  Strg+↑/↓ (oder Shift+K/J): schieben  |  s: Prio-Sort  |  Erledigte (v): {vis} | Kopieren: Shift+Maus"
         )
 
         target = self._find_node_by_key(tree.root, focus_uuid, focus_project)

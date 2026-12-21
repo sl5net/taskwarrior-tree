@@ -27,6 +27,9 @@ Eine schnelle, rein tastaturgesteuerte Baum-Oberfläche für **Taskwarrior 3.x**
 | `r` | Neu laden |
 | `q` | Beenden |
 
+> **Tipp – Text aus der Liste kopieren:**  
+> Um sichtbare Einträge ohne Screenshot zu kopieren, `Shift` gedrückt halten, den Text mit der Maus markieren und **ohne `Shift` loszulassen** per Rechtsklick → *Kopieren* in die Zwischenablage übernehmen (umgeht die Maus-Erfassung der TUI; unter macOS/anderen Terminals kann die Umgehungstaste abweichen).
+
 ## Voraussetzungen & Installation (Manjaro / Linux)
 - **Taskwarrior 3.x** (`task` im `PATH` oder `~/.local/bin/task`)
 - **Python 3.10+**
